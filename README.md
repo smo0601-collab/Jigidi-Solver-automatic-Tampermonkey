@@ -2,7 +2,7 @@
 
 Experimentelles Userscript, das ein [Jigidi](https://www.jigidi.com)-Puzzle automatisch löst: Es liest aus Jigidis eigenen Zeichenaufrufen, welches Teil wo liegt, und zieht jedes Teil per simulierter Maus an seine richtige Position.
 
-> **Status: experimentell.** Getestet: Version 1.0 an einem 12-Teile-Puzzle, Version 1.1 an einem Puzzle mit 246 Teilen und Version 1.2 an 208 Teilen (funktioniert, war aber mit rund 1,7 s pro Teil langsam) und Version 1.4 an 588 Teilen (Genauigkeit 0 bis 1 px, rund 0,77 s pro Teil). Version 1.2 brachte wählbare Tempo-Stufen und eine Protokolldatei, Version 1.3 einen Stop-Button, Version 1.4 bildbasierte Wartezeiten, Version 1.5 Prüfung erst am Rundenende (deutlich schneller bei großen Puzzles). Jigidi kann sein Verhalten jederzeit ändern, dann muss das Script angepasst werden.
+> **Status: experimentell.** Version 2.0 wurde bisher nur gegen eine nachgebaute Spielseite getestet (siehe [Tests](#tests)), noch nicht auf Jigidi selbst. Jigidi kann sein Verhalten jederzeit ändern, dann muss das Script angepasst werden.
 
 ## Installation
 
@@ -13,34 +13,41 @@ Experimentelles Userscript, das ein [Jigidi](https://www.jigidi.com)-Puzzle auto
 
 ## Benutzung
 
-1. Ein Puzzle bei Jigidi öffnen.
-2. Im Seitenpanel unter den Puzzle-Infos erscheint der Block **Auto Solver**.
-3. Auf **Auto-Solve** klicken. Die Seite lädt neu, das Script wartet auf den Spielstart und beginnt zu ziehen.
-4. Fortschritt: Statuszeile und ein Protokollfeld unter dem Button. Pro Teil steht dort Start, Ziel, tatsächliche Landeposition, Fehler in Pixeln und die Dauer in ms.
-5. Am Ende (oder bei einem Fehler) wird automatisch eine **Protokolldatei** `jigidi-protokoll-<Datum>-<Zeit>.txt` heruntergeladen. Mit dem Button **Protokoll speichern** geht das auch jederzeit von Hand, auch nach einem Neuladen (das letzte Protokoll wird im Browser gemerkt).
+1. Ein Puzzle bei Jigidi öffnen und warten, bis es gestartet ist.
+2. Im Seitenpanel auf **Auto-Solve** klicken. Die Seite wird nicht neu geladen.
+3. **Stop** oder Esc hält an, ein weiterer Klick auf **Auto-Solve** macht an derselben Stelle weiter.
 
-**Stoppen:** Während des Laufs bricht der Button **Stop (Esc)** oder die Esc-Taste ab. Das Script lässt dabei die Maustaste los, speichert das Protokoll und zeigt „Gestoppt“. Ein neuer Lauf startet wieder über **Auto-Solve**.
+Während des Laufs ist die eigene Maus über dem Puzzle gesperrt, damit sie kein Teil mitreißt. Liegt der Tab im Hintergrund, pausiert das Script.
 
-**Tempo:**
-- `normal`: nach **jedem** Teil wird gewartet und die Position geprüft (sicher, aber langsam: Jigidi lässt losgelassene Teile etwa 0,65 s einrasten, das summiert sich).
-- `schnell` (Standard) und `maximal`: sofort mit dem nächsten Teil weitermachen, geprüft wird erst **am Ende jeder Runde**. Teile, die danebenliegen, werden in der nächsten Runde neu gezogen. Bei 588 Teilen war ein Zug bei `maximal` rund 0,13 s statt 0,77 s lang (Messung der Zugdauer, die Einrastzeit kam bei der alten Variante noch dazu).
+**Tempo:** `auto` (Standard) wird bei Erfolg schneller und nach Fehlgriffen langsamer. `turbo` darf noch schneller werden, `vorsichtig` bleibt immer langsam.
 
-Das Feld „Raster px“ ist optional. `0` bedeutet automatisch. Nur wenn die Teile nicht einrasten, kann man dort die Zellgröße auf dem Bildschirm von Hand eintragen.
+**Protokoll:** Aufklappbar im Panel, auf Wunsch nach jedem Lauf als `.txt` gespeichert.
 
 ## So funktioniert es
 
-- Das Script hängt sich bei `document-start` in `CanvasRenderingContext2D.putImageData` und `drawImage` ein (`@grant none`, damit der Hook auch in Firefox im Seitenkontext greift).
-- Die Reihenfolge der `putImageData`-Aufrufe entspricht der Position der Teile in der Lösung (Zeile für Zeile).
-- Beim Zeichnen auf den sichtbaren Canvas liest es Position und Maßstab jedes Teils aus der Transformation. Die Zuordnung Teil ↔ Nummer läuft über das Teil-Canvas, ersatzweise über die Bildgröße.
-- Aus dem Zeichen-Versatz ergibt sich die Zellgröße, daraus das Zielraster. Ein Ankerteil in der Mitte wird zuerst gesetzt, danach alle anderen von innen nach außen.
-- Jedes Teil wird mit mehreren `mousemove`, `mousedown`, weiteren `mousemove` und `mouseup` gezogen. Danach wird die tatsächliche Position geprüft, bei Abweichung bis zu dreimal wiederholt.
+- Das Script liest `putImageData` und `drawImage` mit (`@grant none`, `document-start`). Die Reihenfolge der Teilebilder entspricht der Position in der Lösung, die Transformation beim Zeichnen verrät die Lage jedes Teils.
+- Verbundene Teile werden zu **Blöcken** zusammengefasst. Aus ihren Abständen misst das Script das genaue Raster, getrennt nach Breite und Höhe.
+- Es zieht immer einen Block, der direkt an den Hauptblock grenzt, und richtet ihn am Nachbarteil aus. So summieren sich keine Rundungsfehler, und jeder Block braucht nur einen Zug.
+- Nach jedem Zug zeigt die Bewegung, welche Teile wirklich zusammenhängen. Fehlgriffe werden erkannt und korrigiert.
+- Am Ende steht eine **Rüttelprobe**: Der Hauptblock wird ein Stück bewegt. Was nicht mitkommt, hängt nicht fest und wird neu gezogen.
 
 ## Bekannte Grenzen
 
-- Das Script bricht mit einer Meldung ab, wenn die Teilezahl im Panel nicht zur Zahl der von Jigidi erzeugten Teile passt.
-- Es nimmt an, dass Jigidi die Teile per Canvas 2D und `putImageData` erzeugt. Bei WebGL oder Offscreen-Rendering funktioniert es nicht.
-- Bei sehr vielen Teilen können Teile sich gegenseitig verdecken und das Zielraster über den sichtbaren Bereich hinausragen. Das ist nicht ausgiebig getestet.
-- Ob Jigidi simulierte Eingaben dauerhaft akzeptiert, hängt vom aktuellen Jigidi-Code ab.
+- Funktioniert nur, solange Jigidi die Teile per Canvas 2D und `putImageData` erzeugt.
+- Gedrehte Teile werden nicht unterstützt.
+- Das fertige Puzzle muss auf den sichtbaren Bereich passen, sonst vorher herauszoomen.
+
+## Tests
+
+`test/mock.html` ist ein vereinfachter Nachbau der Spielseite (kein Jigidi-Code). Mit installiertem [Playwright](https://playwright.dev):
+
+```
+node test/run.mjs           # feste Fälle, u. a. 588 Teile
+node test/zufall.mjs 60     # zufällige Puzzles
+node test/interaktion.mjs   # Stoppen, Fortsetzen, Mausstörung
+```
+
+Die Tests zeigen, dass die Logik stimmt. Ob sich Jigidi genauso verhält wie der Nachbau, zeigen sie nicht.
 
 ## Diagnose-Scripts
 

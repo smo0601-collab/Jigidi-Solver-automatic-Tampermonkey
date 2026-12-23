@@ -7,373 +7,487 @@
 // @match       https://www.jigidi.com/*/s/*
 // @grant       none
 // @run-at      document-start
-// @version     1.5
-// @description Liest Position, Massstab und Groesse der Teile direkt aus Jigidis drawImage-Aufrufen und zieht die Teile per simulierten Mausevents an die richtige Position.
+// @version     2.0
+// @description Loest Jigidi-Puzzles automatisch: erkennt Teile und bereits verbundene Bloecke aus den Zeichenaufrufen und zieht sie per simulierter Maus zusammen.
 // @license     MIT
 // @homepageURL https://github.com/smo0601-collab/Jigidi-Solver-automatic-Tampermonkey
 // @downloadURL https://raw.githubusercontent.com/smo0601-collab/Jigidi-Solver-automatic-Tampermonkey/main/jigidi-auto-solver.user.js
 // @updateURL   https://raw.githubusercontent.com/smo0601-collab/Jigidi-Solver-automatic-Tampermonkey/main/jigidi-auto-solver.user.js
 // ==/UserScript==
 
-// WICHTIG: Den originalen "Jigidi Bingo Solver" und die Diagnose-Scripts fuer diese Seite deaktivieren.
-// Dieses Script laeuft mit @grant none direkt im Seitenkontext (noetig fuer Firefox),
-// Einstellungen liegen deshalb in localStorage.
+// WICHTIG: Den "Jigidi Bingo Solver" und die Diagnose-Scripts fuer diese Seite deaktivieren.
+// Laeuft mit @grant none direkt im Seitenkontext (noetig fuer Firefox), Einstellungen liegen in localStorage.
+//
+// Ablauf: 1. Zeichenaufrufe mitlesen -> Position jedes Teils.  2. Verbundene Teile zu Bloecken zusammenfassen und
+// daraus das genaue Raster messen.  3. Immer den naechsten Block an den Hauptblock ziehen, Ziel relativ zum direkten
+// Nachbarteil.  4. Ruettelprobe: Hauptblock bewegen; was nicht mitkommt, haengt nicht fest und wird neu gezogen.
 
 (function () {
     'use strict';
 
-    const VERSION = '1.5';
-    // Tempo-Profile, Wartezeiten in BILDERN (Frames) statt Millisekunden.
-    // HOVER = Bilder ueber dem Teil vor dem Klick, DOWN = Bilder nach dem Klick, STEPS = Zwischenschritte beim Ziehen,
-    // HOLD = Bilder am Ziel halten, SETTLE = maximale Bilder Wartezeit nach dem Loslassen (nur mit VERIFY).
-    // VERIFY = true: nach JEDEM Teil warten und die Position pruefen (sicher, aber langsam: Jigidi laesst die Teile
-    //          nach dem Loslassen ca. 0,65 s einrasten). false: sofort mit dem naechsten Teil weitermachen und
-    //          erst am Ende jeder Runde pruefen. Teile, die danebenliegen, werden in der naechsten Runde neu gezogen.
-    const PRESETS = {
-        normal:  { HOVER: 2, DOWN: 2, STEPS: 8, HOLD: 4, SETTLE: 12, VERIFY: true },
-        schnell: { HOVER: 1, DOWN: 1, STEPS: 4, HOLD: 2, SETTLE: 8,  VERIFY: false },
-        maximal: { HOVER: 1, DOWN: 1, STEPS: 2, HOLD: 1, SETTLE: 6,  VERIFY: false }
-    };
-    const CFG = {
-        ROUNDS: 3,
-        TRIES: 3,         // Versuche pro Teil und Runde
-        TOL: 0.2,         // erlaubter Abstand zum Ziel in Teilebreiten
-        SPEED: 'schnell'
-    };
+    const VERSION = '2.0';
 
-    const log = (...a) => console.log('[AutoSolver]', ...a);
-    // Stop: jede Wartezeit prueft das Flag und bricht per Exception ab (Button "Stop" oder Esc-Taste)
-    let stopRequested = false;
-    let held = null; // gerade gehaltenes Teil {cv, x, y}, wird beim Stoppen losgelassen
-    // Frame-Messung: wie lange dauert ein Bild auf dieser Seite? (steht im Protokoll)
-    const perf = { frames: 0, ms: 0 };
-    const frame = () => new Promise((resolve, reject) => {
-        const t = performance.now();
-        let done = false;
-        const fin = () => {
-            if (done) return;
-            done = true;
-            perf.frames++; perf.ms += performance.now() - t;
-            stopRequested ? reject(new Error('STOP')) : resolve();
-        };
-        requestAnimationFrame(fin);
-        setTimeout(fin, 150); // Rueckfall, falls der Tab im Hintergrund keine Bilder zeichnet
-    });
-    const frames = async n => { for (let i = 0; i < n; i++) await frame(); };
-    const sleep = ms => new Promise((resolve, reject) => setTimeout(() => stopRequested ? reject(new Error('STOP')) : resolve(), ms));
-
-    // Protokoll: Zeitstempel (Sekunden seit Scriptstart), Panel-Anzeige, Konsole und Datei-Download
-    const T0 = Date.now();
-    const logLines = [];
-    let traceFn = () => {};
-    const trace = t => {
-        const line = `[${((Date.now() - T0) / 1000).toFixed(1).padStart(6)}s] ${t}`;
-        logLines.push(line);
-        console.log('[AutoSolver]', line);
-        traceFn(line);
+    // Wartezeiten je Zug in Bildern: ueber dem Teil, nach dem Druecken, Zwischenschritte, am Ziel, nach dem Loslassen
+    const LEVELS = [
+        { hover: 0, down: 0, steps: 1, hold: 0, after: 1 },
+        { hover: 0, down: 1, steps: 1, hold: 1, after: 1 },
+        { hover: 1, down: 1, steps: 2, hold: 1, after: 1 },
+        { hover: 2, down: 2, steps: 5, hold: 3, after: 3 }
+    ];
+    // start = Anfangsstufe, min = schnellste erlaubte Stufe. Das Tempo passt sich an: Erfolg = schneller, Fehlgriff = langsamer
+    const MODES = {
+        vorsichtig: { start: 3, min: 3 },
+        auto: { start: 2, min: 1 },
+        turbo: { start: 1, min: 0 }
     };
 
     const store = {
         get(k, d) { try { const v = localStorage.getItem('jas_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-        set(k, v) { try { localStorage.setItem('jas_' + k, JSON.stringify(v)); } catch (e) { /* ignore */ } }
+        set(k, v) { try { localStorage.setItem('jas_' + k, JSON.stringify(v)); } catch (e) { /* Speicher gesperrt oder voll */ } }
     };
 
-    CFG.SPEED = store.get('speed', 'schnell');
-    if (!PRESETS[CFG.SPEED]) CFG.SPEED = 'schnell';
-    Object.assign(CFG, PRESETS[CFG.SPEED]);
+    // ---------- Mitlesen der Zeichenaufrufe ----------
+    // total: Anzahl putImageData-Aufrufe (= Teilebilder in Loesungsreihenfolge); piece: Teil-Canvas -> Daten des Teils
+    const rec = { total: 0, buf: new WeakMap(), piece: new WeakMap(), list: [], seq: 0 };
 
-    // ---------- Aufzeichnung (Hook, so frueh wie moeglich, nur im Auto-Modus) ----------
-    // sizes: Groesse jedes putImageData-Aufrufs, Index = Teil-Nummer in Loesungsreihenfolge
-    // pieces: letzte gezeichnete Position (Zellmitte), Massstab und Zeichenreihenfolge pro Teil
-    // putOn: Zwischenpuffer-Canvas -> Nummer seines letzten putImageData; tag: Teil-Canvas -> Teil-Nummer
-    const rec = { sizes: [], ids: new Map(), idsLen: -1, dupes: [], pieces: new Map(), seq: 0, minOff: Infinity, putOn: new WeakMap(), tag: new WeakMap(), tagged: 0 };
-    const state = { active: store.get('run', false) };
-
-    function buildIds() {
-        rec.ids = new Map();
-        rec.dupes = [];
-        rec.sizes.forEach(([w, h], i) => {
-            const k = w + 'x' + h;
-            if (rec.ids.has(k)) { rec.ids.set(k, -1); rec.dupes.push(k); } else rec.ids.set(k, i);
-        });
-        rec.idsLen = rec.sizes.length;
-    }
-
-    if (state.active) {
-        store.set('run', false); // nie in eine Reload-Schleife geraten
+    (function hook() {
         const proto = CanvasRenderingContext2D.prototype;
-        const oPut = proto.putImageData;
-        const oDraw = proto.drawImage;
+        const oPut = proto.putImageData, oDraw = proto.drawImage;
 
         proto.putImageData = function (img) {
-            try {
-                const pid = rec.sizes.length;
-                rec.sizes.push([img.width, img.height]);
-                if (this.canvas) rec.putOn.set(this.canvas, pid);
-            } catch (e) { /* ignore */ }
+            try { rec.buf.set(this.canvas, { raw: rec.total++, w: img.width, h: img.height }); } catch (e) { /* ignore */ }
             return oPut.apply(this, arguments);
         };
-
-        proto.drawImage = function (src) {
+        proto.drawImage = function (src, a1, a2, a3, a4, a5, a6) {
             try {
                 const cv = this.canvas;
-                // Kopiert Jigidi den Zwischenpuffer in ein eigenes (nicht sichtbares) Teil-Canvas? Dann merken wir uns dessen Teil-Nummer.
-                if (cv && src && !cv.isConnected && rec.putOn.has(src)) {
-                    const pid = rec.putOn.get(src), sz = rec.sizes[pid];
-                    if (sz && cv.width === sz[0] && cv.height === sz[1] && !rec.tag.has(cv)) { rec.tag.set(cv, pid); rec.tagged++; }
-                }
-                if (cv && cv.isConnected && src && rec.sizes.length) {
-                    if (rec.idsLen !== rec.sizes.length) buildIds();
-                    let id = rec.tag.get(src);
-                    if (id === undefined) id = rec.ids.get(src.width + 'x' + src.height);
-                    if (id !== undefined && id >= 0) {
-                        const a = arguments;
-                        const dx = a.length >= 9 ? a[5] : a[1];
-                        const dy = a.length >= 9 ? a[6] : a[2];
+                const p = rec.piece.get(src);
+                if (p !== undefined) {
+                    if (cv.isConnected) {
                         const m = this.getTransform();
-                        rec.pieces.set(id, { x: m.e, y: m.f, s: m.a, t: rec.seq++ });
-                        if (typeof dx === 'number' && Math.abs(dx) > 5) rec.minOff = Math.min(rec.minOff, Math.abs(dx));
-                        if (typeof dy === 'number' && Math.abs(dy) > 5) rec.minOff = Math.min(rec.minOff, Math.abs(dy));
+                        const long = arguments.length >= 9;
+                        p.x = m.e; p.y = m.f; p.s = Math.hypot(m.a, m.b); p.rot = m.b;
+                        p.ox = long ? a5 : a1; p.oy = long ? a6 : a2;
+                        p.cv = cv; p.t = ++rec.seq;
+                    }
+                } else if (!cv.isConnected) {
+                    const b = rec.buf.get(src);
+                    // Zwischenpuffer wird in das eigene Canvas des Teils kopiert
+                    if (b && cv.width === b.w && cv.height === b.h) {
+                        const q = { raw: b.raw, w: b.w, h: b.h, x: 0, y: 0, s: 0, rot: 0, ox: 0, oy: 0, cv: null, t: 0 };
+                        rec.piece.set(cv, q);
+                        rec.list[b.raw] = q;
                     }
                 }
-            } catch (e) { /* ignore */ }
+            } catch (e) { /* das Spiel darf nie an uns scheitern */ }
             return oDraw.apply(this, arguments);
         };
-        log('Hook installiert (Auto-Modus).');
+    })();
+
+    // ---------- Warten, Stoppen, eigene Maus sperren ----------
+    let running = false, stopRequested = false, held = null;
+    const perf = { frames: 0, ms: 0 };
+
+    const frame = () => new Promise((resolve, reject) => {
+        const t = performance.now();
+        const fin = () => {
+            if (stopRequested) return reject(new Error('STOP'));
+            // Im Hintergrund zeichnet der Browser nicht: pausieren, statt blind zu ziehen
+            if (document.hidden) return setTimeout(fin, 300);
+            perf.frames++; perf.ms += performance.now() - t;
+            resolve();
+        };
+        if (document.hidden) setTimeout(fin, 300); else {
+            let done = false;
+            const once = () => { if (!done) { done = true; fin(); } };
+            requestAnimationFrame(once);
+            setTimeout(once, 400);
+        }
+    });
+    const frames = async n => { for (let i = 0; i < n; i++) await frame(); };
+    const sleep = ms => new Promise((resolve, reject) => setTimeout(() => stopRequested ? reject(new Error('STOP')) : resolve(), ms));
+
+    // Waehrend des Laufs wuerde jede echte Mausbewegung das gezogene Teil mitreissen
+    for (const type of ['mousemove', 'mousedown', 'mouseup', 'touchstart', 'touchmove', 'touchend', 'mousewheel', 'wheel']) {
+        window.addEventListener(type, e => {
+            if (!running || !e.isTrusted) return;
+            const onCanvas = e.target && e.target.tagName === 'CANVAS';
+            if (onCanvas || type === 'mousemove' || type === 'mouseup') e.stopImmediatePropagation();
+        }, { capture: true, passive: true });
     }
+
+    // ---------- Protokoll ----------
+    let T0 = Date.now();
+    let logLines = [], onLog = () => {};
+    const trace = t => {
+        const line = `[${((Date.now() - T0) / 1000).toFixed(1).padStart(6)}s] ${t}`;
+        logLines.push(line);
+        console.log('[AutoSolver]', line);
+        onLog(line);
+    };
 
     // ---------- Maus simulieren ----------
-    function fire(cv, type, x, y, buttons) {
-        const r = cv.getBoundingClientRect();
-        const cx = r.left + x * r.width / cv.width;
-        const cy = r.top + y * r.height / cv.height;
+    function fire(cv, type, cx, cy, buttons) {
         cv.dispatchEvent(new MouseEvent('mouse' + type, {
             bubbles: true, cancelable: true, view: window,
-            clientX: cx, clientY: cy, screenX: cx, screenY: cy,
-            button: 0, buttons
+            clientX: cx, clientY: cy, screenX: cx, screenY: cy, button: 0, buttons
         }));
     }
-
-    async function drag(cv, from, to) {
-        // Wie ein Mensch: erst ueber das Teil fahren (Jigidi bestimmt das Teil im mousemove), dann klicken
-        fire(cv, 'move', from.x - 30, from.y - 20, 0);
-        fire(cv, 'move', from.x - 10, from.y - 6, 0);
-        fire(cv, 'move', from.x, from.y, 0);
-        await frames(CFG.HOVER);
-        fire(cv, 'down', from.x, from.y, 1);
-        held = { cv, x: from.x, y: from.y };
-        await frames(CFG.DOWN);
-        fire(cv, 'move', from.x + 3, from.y + 2, 1);
-        await frame();
-        for (let s = 1; s <= CFG.STEPS; s++) {
-            const t = s / CFG.STEPS;
-            const mx = from.x + (to.x - from.x) * t, my = from.y + (to.y - from.y) * t;
-            fire(cv, 'move', mx, my, 1);
-            held.x = mx; held.y = my;
-            await frame();
-        }
-        // Am Ziel kurz halten, damit das Teil dem Zeiger folgen kann
-        for (let k = 0; k < CFG.HOLD; k++) {
-            fire(cv, 'move', to.x, to.y, 1);
-            await frame();
-        }
-        fire(cv, 'up', to.x, to.y, 0);
-        held = null;
+    function release() {
+        if (held) { fire(held.cv, 'up', held.x, held.y, 0); held = null; }
     }
 
-    // Wartet, bis das Teil nach jetzt neu gezeichnet wurde, und liefert seine aktuelle Position
-    async function fresh(id) {
-        const t0 = rec.seq;
-        for (let i = 0; i < 40; i++) {
-            const p = rec.pieces.get(id);
-            if (p && p.t >= t0) return p;
-            await frame();
+    // Zieht vom Canvas-Punkt (x, y) um (dx, dy). Browser runden Mauspositionen, deshalb wird hier bewusst selbst gerundet.
+    async function drag(cv, x, y, dx, dy, L) {
+        const r = cv.getBoundingClientRect();
+        const kx = r.width / cv.width, ky = r.height / cv.height;
+        const sx = Math.round(r.left + x * kx), sy = Math.round(r.top + y * ky);
+        const ex = sx + Math.round(dx * kx), ey = sy + Math.round(dy * ky);
+        fire(cv, 'move', sx - 2, sy - 1, 0);
+        fire(cv, 'move', sx, sy, 0);
+        await frames(L.hover);
+        fire(cv, 'down', sx, sy, 1);
+        held = { cv, x: sx, y: sy };
+        await frames(L.down);
+        for (let i = 1; i <= L.steps; i++) {
+            held.x = Math.round(sx + (ex - sx) * i / L.steps);
+            held.y = Math.round(sy + (ey - sy) * i / L.steps);
+            fire(cv, 'move', held.x, held.y, 1);
+            if (i < L.steps) await frame();
         }
-        return rec.pieces.get(id);
-    }
-
-    // Nach dem Loslassen: hoechstens SETTLE Bilder warten, aber sofort weiter, sobald das Teil am Ziel ist
-    async function settle(id, tx, ty, pitch) {
-        let q = await fresh(id);
-        for (let i = 1; i < CFG.SETTLE; i++) {
-            if (q && Math.hypot(q.x - tx, q.y - ty) < CFG.TOL * pitch) break;
-            q = await fresh(id);
-        }
-        return q;
-    }
-
-    // Greifpunkt: Zellmitte, bei Verdeckung durch spaeter gezeichnete (obenliegende) Teile seitlich versetzt
-    function pickPoint(id, half) {
-        const p = rec.pieces.get(id);
-        const offs = [[0, 0], [0.3, 0], [-0.3, 0], [0, 0.3], [0, -0.3], [0.3, 0.3], [-0.3, -0.3]];
-        for (const [ox, oy] of offs) {
-            const x = p.x + ox * half * 2, y = p.y + oy * half * 2;
-            let covered = false;
-            for (const [oid, q] of rec.pieces) {
-                if (oid !== id && q.t > p.t && Math.abs(x - q.x) < half * 0.85 && Math.abs(y - q.y) < half * 0.85) { covered = true; break; }
-            }
-            if (!covered) return { x, y };
-        }
-        return { x: p.x, y: p.y };
-    }
-
-    // Zieht Teil id so, dass seine Zellmitte auf (tx, ty) landet; prueft das Ergebnis und versucht es erneut
-    async function movePiece(cv, id, tx, ty, pitch, verify = CFG.VERIFY) {
-        if (!verify) {
-            // Ohne Pruefung: ziehen, ein Bild warten, sofort weiter (Kontrolle am Rundenende)
-            const p0 = rec.pieces.get(id);
-            const g0 = pickPoint(id, pitch / 2);
-            const t0 = Date.now();
-            await drag(cv, g0, { x: g0.x + (tx - p0.x), y: g0.y + (ty - p0.y) });
-            await frame();
-            return { ok: null, q: null, err: NaN, tries: 1, tDrag: Date.now() - t0, tSet: 0 };
-        }
-        let q = null, err = Infinity, tries = 0, tDrag = 0, tSet = 0;
-        for (; tries < CFG.TRIES; tries++) {
-            const p = rec.pieces.get(id);
-            const g = pickPoint(id, pitch / 2);
-            const t1 = Date.now();
-            await drag(cv, g, { x: g.x + (tx - p.x), y: g.y + (ty - p.y) });
-            const t2 = Date.now();
-            q = await settle(id, tx, ty, pitch);
-            tSet += Date.now() - t2; tDrag += t2 - t1;
-            err = q ? Math.hypot(q.x - tx, q.y - ty) : Infinity;
-            if (err < CFG.TOL * pitch) { tries++; break; }
-        }
-        return { ok: err < CFG.TOL * pitch, q, err, tries, tDrag, tSet };
+        await frames(L.hold);
+        release();
+        await frames(L.after);
     }
 
     // ---------- Loesen ----------
-    async function run(cv, cols, rows, setStatus) {
+    const median = a => { const b = [...a].sort((p, q) => p - q); return b[b.length >> 1]; };
+    const bodyClass = () => (document.getElementById('body') || document.body).className.replace(/\s+/g, ' ').trim();
+
+    async function solve(cols, rows, ui) {
         const N = cols * rows;
-        trace(`Auto Solver v${VERSION}, ${cols}x${rows} = ${N} Teile, Tempo "${CFG.SPEED}" ${JSON.stringify(PRESETS[CFG.SPEED])}`);
-        if (typeof CanvasRenderingContext2D.prototype.getTransform !== 'function') throw new Error('Browser unterstuetzt getTransform nicht.');
+        const mode = MODES[ui.mode] || MODES.auto;
+        trace(`Auto Solver v${VERSION}, ${cols}x${rows} = ${N} Teile, Tempo ${ui.mode}`);
 
-        // 1) Jigidi muss genau N Teile erzeugen, sonst stimmt die Zuordnung Teil -> Position nicht
-        for (let i = 0; i < 40 && rec.sizes.length < N; i++) { await sleep(500); setStatus(`Warte auf Teile ... ${rec.sizes.length}/${N}`); }
-        await sleep(2500);
-        setStatus(`Panel: ${cols}x${rows} = ${N} Teile, Jigidi hat ${rec.sizes.length} Teile erzeugt.`);
-        if (rec.sizes.length !== N) {
-            throw new Error(`Panel sagt ${cols}x${rows} = ${N} Teile, Jigidi hat aber ${rec.sizes.length} erzeugt. Zuordnung waere falsch.`);
+        // 1) Warten, bis alle Teile erzeugt, gezeichnet und das Spiel gestartet ist
+        let P = null, why = '';
+        for (let i = 0; i < 240 && !P; i++) {
+            const base = rec.total - N; // nach einem Neustart im Spiel zaehlt der letzte Satz Teile
+            const set = rec.list.slice(Math.max(0, base), base + N);
+            const drawn = set.filter(p => p && p.t > 0).length;
+            if (/game-loading|mode-init/.test(bodyClass())) why = 'Warte auf Spielstart (falls noetig im Spiel auf Start klicken)';
+            else if (rec.total < N || rec.total % N !== 0) why = `Teile erzeugt: ${rec.total}, erwartet: ${N}`;
+            else if (drawn < N) why = `Teile sichtbar: ${drawn}/${N} (evtl. herauszoomen)`;
+            else { P = set; break; }
+            ui.status(why + ' ...');
+            // Jigidi zeichnet nur bei Aenderungen: kleine Mausbewegung stoesst ein neues Bild an
+            const c = document.querySelector('canvas');
+            if (c && i % 4 === 3) { fire(c, 'move', 5 + i % 3, 5, 0); }
+            await sleep(250);
         }
-        buildIds();
-        if (rec.dupes.length) trace(`Hinweis: gleiche Teilegroessen (${rec.dupes.join(', ')}), Zuordnung ueber die Teil-Canvas (${rec.tagged}/${N} erkannt).`);
+        if (!P) throw new Error('Abbruch nach 60 s. ' + why);
+        const cv = P[0].cv;
+        if (P.some(p => Math.abs(p.rot) > 1e-6)) throw new Error('Gedrehte Teile werden nicht unterstuetzt.');
+        const wasActive = /game-active/.test(bodyClass());
+        const finished = () => wasActive && !/game-active/.test(bodyClass());
 
-        // 2) Auf Spielstart und auf die ersten Zeichenaufrufe warten
-        const bodyEl = document.getElementById('body') || document.body;
-        for (let t = 0; t < 120 && /game-loading|mode-init/.test(bodyEl.className); t++) {
-            setStatus(`Warte auf Spielstart ... Falls noetig im Spiel auf Start klicken. Status: ${bodyEl.className.replace(/\s+/g, ' ')}`);
-            await sleep(500);
-        }
-        for (let t = 0; t < 60 && rec.pieces.size < N; t++) {
-            setStatus(`Warte auf gezeichnete Teile ... ${rec.pieces.size}/${N}`);
-            await sleep(500);
-        }
-        if (rec.pieces.size < N) {
-            throw new Error(`Nur ${rec.pieces.size}/${N} Teile konnten zugeordnet werden (Teil-Canvas erkannt: ${rec.tagged}, gleiche Groessen: ${rec.dupes.join(', ') || 'keine'}).`);
-        }
-
-        // 3) Teilegroesse auf dem Bildschirm = Zellgroesse im Teilebild x Massstab
-        const first = rec.pieces.get(0);
-        const scale = first.s;
-        const manual = store.get('pitch', 0);
-        if (!isFinite(rec.minOff)) throw new Error('Zellgroesse konnte nicht bestimmt werden.');
-        const pitch = manual > 0 ? manual : 2 * rec.minOff * scale;
-        trace(`Teile: ${N}, Massstab ${scale.toFixed(3)}, Zelle im Bild ${(2 * rec.minOff).toFixed(0)}px -> Raster ${pitch.toFixed(1)}px ${manual > 0 ? '(manuell)' : ''}`);
-
-        // 4) Brettmitte = Mittelpunkt der aktuell verstreuten Teile, Anker = mittlere Zelle
-        let mx = 0, my = 0;
-        for (const p of rec.pieces.values()) { mx += p.x; my += p.y; }
-        mx /= N; my /= N;
-        const ac = Math.round((cols - 1) / 2), ar = Math.round((rows - 1) / 2), aId = ar * cols + ac;
-        const ax = mx + (ac - (cols - 1) / 2) * pitch, ay = my + (ar - (rows - 1) / 2) * pitch;
-
-        setStatus('Setze Ankerteil ...');
-        const a0 = rec.pieces.get(aId);
-        const ra = await movePiece(cv, aId, ax, ay, pitch, true);
-        trace(`Anker ${aId}: war ${a0.x.toFixed(0)},${a0.y.toFixed(0)} -> ${ra.q.x.toFixed(0)},${ra.q.y.toFixed(0)} (Ziel ${ax.toFixed(0)},${ay.toFixed(0)}, Versuche ${ra.tries})`);
-        trace(`Bilddauer auf dieser Seite im Schnitt ${perf.frames ? (perf.ms / perf.frames).toFixed(0) : '?'}ms (Ankerzug: Ziehen ${ra.tDrag}ms + Setzen ${ra.tSet}ms)`);
-
-        const order = [];
-        for (let id = 0; id < N; id++) if (id !== aId) order.push(id);
-        order.sort((a, b) =>
-            (Math.abs(a % cols - ac) + Math.abs(Math.floor(a / cols) - ar)) -
-            (Math.abs(b % cols - ac) + Math.abs(Math.floor(b / cols) - ar)));
-
-        // Wartet, bis sich keine Teilposition mehr aendert (Jigidi laesst losgelassene Teile noch einrasten)
-        const quiet = async (maxMs = 4000) => {
-            const sig = () => { let v = 0; for (const q of rec.pieces.values()) v += q.x * 3 + q.y; return v; };
-            let last = sig();
-            const t0 = Date.now();
-            for (;;) {
-                await sleep(300);
-                const cur = sig();
-                if (Math.abs(cur - last) < 0.5 || Date.now() - t0 > maxMs) return;
-                last = cur;
-            }
-        };
-        const countPlaced = () => {
-            const A = rec.pieces.get(aId);
-            let n = 1;
-            for (const id of order) {
-                const q = rec.pieces.get(id);
-                const tx = A.x + (id % cols - ac) * pitch, ty = A.y + (Math.floor(id / cols) - ar) * pitch;
-                if (q && Math.hypot(q.x - tx, q.y - ty) < CFG.TOL * pitch) n++;
-            }
-            return n;
+        const col = id => id % cols, row = id => Math.floor(id / cols);
+        const neighbours = id => {
+            const c = col(id), r = row(id), o = [];
+            if (c > 0) o.push(id - 1);
+            if (c < cols - 1) o.push(id + 1);
+            if (r > 0) o.push(id - cols);
+            if (r < rows - 1) o.push(id + cols);
+            return o;
         };
 
-        const stats = { ms: 0, moved: 0, retries: 0, miss: 0 };
-        const tStart = Date.now();
-        let placed = 0;
-        for (let round = 1; round <= CFG.ROUNDS; round++) {
-            let moved = 0;
-            for (const id of order) {
-                const c = id % cols, r = Math.floor(id / cols);
-                const A = rec.pieces.get(aId);
-                const tx = A.x + (c - ac) * pitch, ty = A.y + (r - ar) * pitch;
-                const p = rec.pieces.get(id);
-                if (Math.hypot(p.x - tx, p.y - ty) < CFG.TOL * pitch) continue;
-
-                const tp = Date.now();
-                const res = await movePiece(cv, id, tx, ty, pitch);
-                const ms = Date.now() - tp;
-                stats.ms += ms; stats.moved++; stats.retries += res.tries - 1; moved++;
-                if (res.ok === false) stats.miss++;
-                const tail = res.q
-                    ? `-> ${res.q.x.toFixed(0)},${res.q.y.toFixed(0)} (Fehler ${res.err.toFixed(0)}px, ${res.tries}x, ${ms}ms = Ziehen ${res.tDrag} + Setzen ${res.tSet}) ${res.ok ? 'OK' : 'daneben'}`
-                    : `(${ms}ms, Pruefung am Rundenende)`;
-                trace(`R${round} Teil ${id} (Sp${c + 1}/Z${r + 1}): von ${p.x.toFixed(0)},${p.y.toFixed(0)} Ziel ${tx.toFixed(0)},${ty.toFixed(0)} ${tail}`);
-                setStatus(`Runde ${round}/${CFG.ROUNDS}: ${moved} Teile bewegt`);
+        // 2) Raster: erst grob aus dem Teilebild, dann genau aus Teilen, die schon verbunden sind
+        const s = P[0].s;
+        const cell = {
+            x: 2 * s * (Math.min(...P.map(p => Math.abs(p.ox))) - 1),
+            y: 2 * s * (Math.min(...P.map(p => Math.abs(p.oy))) - 1)
+        };
+        const calibrate = () => {
+            const tol = 0.08, dxs = [], dys = [];
+            for (let id = 0; id < N; id++) {
+                const p = P[id];
+                if (col(id) < cols - 1) {
+                    const q = P[id + 1], dx = q.x - p.x;
+                    if (Math.abs(q.y - p.y) < 0.06 * cell.y && Math.abs(dx - cell.x) < tol * cell.x) dxs.push(dx);
+                }
+                if (row(id) < rows - 1) {
+                    const q = P[id + cols], dy = q.y - p.y;
+                    if (Math.abs(q.x - p.x) < 0.06 * cell.x && Math.abs(dy - cell.y) < tol * cell.y) dys.push(dy);
+                }
             }
-            setStatus(`Runde ${round}/${CFG.ROUNDS}: warte, bis alle Teile eingerastet sind ...`);
-            await quiet();
-            placed = countPlaced();
-            trace(`Runde ${round}: ${placed}/${N} platziert (${moved} Teile in dieser Runde bewegt)`);
-            setStatus(`Runde ${round}/${CFG.ROUNDS}: ${placed}/${N} platziert`);
-            if (placed >= N) break;
+            if (dxs.length > 2) cell.x = median(dxs);
+            if (dys.length > 2) cell.y = median(dys);
+            return dxs.length + dys.length;
+        };
+        const rough = `${cell.x.toFixed(2)}x${cell.y.toFixed(2)}`;
+        const pairs = calibrate();
+        const pitch = Math.min(cell.x, cell.y);
+        trace(`Massstab ${s.toFixed(3)}, Raster geschaetzt ${rough}px, gemessen ${cell.x.toFixed(2)}x${cell.y.toFixed(2)}px (${pairs} verbundene Paare)`);
+
+        // 3) Bloecke. grp[id] = Blocknummer, members = Blocknummer -> Teile
+        const grp = new Int32Array(N);
+        const members = new Map();
+        let nextG = 0;
+        const setGroup = ids => {
+            const g = nextG++;
+            for (const id of ids) {
+                const old = members.get(grp[id]);
+                if (old) { old.delete(id); if (!old.size) members.delete(grp[id]); }
+                grp[id] = g;
+            }
+            members.set(g, new Set(ids));
+            return g;
+        };
+        const join = (a, b) => {
+            if (a === b) return a;
+            let A = members.get(a), B = members.get(b);
+            if (A.size < B.size) { [a, b] = [b, a]; [A, B] = [B, A]; }
+            for (const id of B) { grp[id] = a; A.add(id); }
+            members.delete(b);
+            return a;
+        };
+        const fits = (a, b, tol) => Math.abs(P[b].x - P[a].x - (col(b) - col(a)) * cell.x) < tol &&
+                                    Math.abs(P[b].y - P[a].y - (row(b) - row(a)) * cell.y) < tol;
+        grp.fill(-1);
+        for (let id = 0; id < N; id++) setGroup([id]);
+        const startTol = Math.max(0.15, 0.03 * pitch);
+        for (let id = 0; id < N; id++) for (const n of neighbours(id)) if (n > id && fits(id, n, startTol)) join(grp[id], grp[n]);
+
+        const biggest = () => { let b = -1, n = 0; for (const [g, m] of members) if (m.size > n) { n = m.size; b = g; } return b; };
+        let mainId; // ein Teil des Hauptblocks, der Block selbst ist immer grp[mainId]
+        if (members.get(biggest()).size > 1) mainId = members.get(biggest()).values().next().value;
+        else mainId = Math.floor(rows / 2) * cols + Math.floor(cols / 2);
+        const main = () => grp[mainId];
+        trace(`Start: ${members.size} Bloecke, groesster hat ${members.get(main()).size} Teile -> mindestens ${members.size - 1} Zuege noetig`);
+
+        // Greifpunkt eines Teils, der von keinem spaeter gezeichneten (obenliegenden) fremden Teil verdeckt ist
+        const PTS = [[0, 0], [0.22, 0], [-0.22, 0], [0, 0.22], [0, -0.22], [0.22, 0.22], [-0.22, -0.22], [0.22, -0.22], [-0.22, 0.22]];
+        const grip = id => {
+            const p = P[id];
+            const near = P.filter(q => q.t > p.t && grp[q.raw % N] !== grp[id] && Math.abs(q.x - p.x) < 2 * cell.x && Math.abs(q.y - p.y) < 2 * cell.y);
+            for (const [ox, oy] of PTS) {
+                const x = p.x + ox * cell.x, y = p.y + oy * cell.y;
+                if (x < 2 || y < 2 || x > cv.width - 2 || y > cv.height - 2) continue;
+                if (!near.some(q => {
+                    const l = q.x + q.ox * q.s, t = q.y + q.oy * q.s;
+                    return x > l && x < l + q.w * q.s && y > t && y < t + q.h * q.s;
+                })) return { id, x, y };
+            }
+            return null;
+        };
+        const gripBlock = g => {
+            let i = 0;
+            for (const id of members.get(g)) {
+                const h = grip(id);
+                if (h) return h;
+                if (++i > 60) break;
+            }
+            return null;
+        };
+
+        // 4) Ein Zug: Block am Greifpunkt h um (dx, dy) ziehen und aus der Bewegung lernen, was wirklich zusammenhaengt
+        const X = new Float64Array(N), Y = new Float64Array(N);
+        const stat = { moves: 0, miss: 0, off: 0, wrong: 0, pan: 0 };
+        let level = mode.start, streak = 0;
+        const banned = [0, 0, 0, 0];
+        const good = () => { if (++streak >= 10 && level > mode.min && banned[level - 1] < 2) { level--; streak = 0; } };
+        const bad = () => { streak = 0; banned[level]++; if (level < LEVELS.length - 1) level++; };
+
+        const panBack = async (dx, dy) => {
+            for (let y = 20; y < cv.height; y += Math.ceil(cell.y)) for (let x = 20; x < cv.width; x += Math.ceil(cell.x)) {
+                if (P.some(q => Math.abs(q.x - x) < cell.x && Math.abs(q.y - y) < cell.y)) continue;
+                await drag(cv, x, y, dx, dy, LEVELS[3]);
+                await frames(2);
+                return;
+            }
+        };
+        const moveBlock = async (h, dx, dy) => {
+            for (let i = 0; i < N; i++) { X[i] = P[i].x; Y[i] = P[i].y; }
+            const believed = new Set(members.get(grp[h.id]));
+            await drag(cv, h.x, h.y, dx, dy, LEVELS[level]);
+            stat.moves++;
+            const reached = () => Math.abs(P[h.id].x - X[h.id] - dx) < tolDrop && Math.abs(P[h.id].y - Y[h.id] - dy) < tolDrop;
+            for (let i = 0; i < 12 && !reached() && !finished(); i++) await frame();
+            if (finished()) return 'fertig';
+
+            const moved = [];
+            for (let i = 0; i < N; i++) if (Math.hypot(P[i].x - X[i], P[i].y - Y[i]) > 0.75) moved.push(i);
+            if (Math.hypot(dx, dy) > 2) {
+                if (moved.length === N && believed.size < N) { // Hintergrund erwischt: Ansicht zurueckschieben
+                    stat.pan++;
+                    await panBack(X[0] - P[0].x, Y[0] - P[0].y);
+                    return 'verfehlt';
+                }
+                if (!moved.includes(h.id)) {
+                    if (moved.length) { stat.wrong++; setGroup(moved); return 'falsches Teil'; }
+                    stat.miss++;
+                    return 'verfehlt';
+                }
+                // Bewegt wurde genau ein echter Block: Annahmen korrigieren
+                if (moved.length !== believed.size || moved.some(i => !believed.has(i))) {
+                    setGroup(moved);
+                    for (const id of believed) if (P[id].x === X[id] && P[id].y === Y[id] && grp[id] !== grp[h.id]) setGroup([id]);
+                }
+            }
+            if (!reached()) { stat.off++; return 'daneben'; }
+            return 'ok';
+        };
+        const tolDrop = Math.max(1.5, 0.15 * pitch);
+
+        // Brett muss auf den Canvas passen: ggf. Hauptblock (oder erstes Teil) verschieben
+        const placeMain = async () => {
+            const p = P[mainId];
+            const l = p.x - (col(mainId) + 0.7) * cell.x, t = p.y - (row(mainId) + 0.7) * cell.y;
+            const w = (cols + 0.4) * cell.x, h = (rows + 0.4) * cell.y;
+            const shift = (a, len, max) => len > max ? (max - len) / 2 - a : a < 0 ? -a : a + len > max ? max - len - a : 0;
+            const dx = shift(l, w, cv.width), dy = shift(t, h, cv.height);
+            if (w > cv.width || h > cv.height) trace('Hinweis: Das fertige Puzzle ist groesser als der sichtbare Bereich, bitte herauszoomen.');
+            if (Math.hypot(dx, dy) < 3) return;
+            const g = gripBlock(main());
+            if (g) trace(`Hauptblock in den sichtbaren Bereich schieben: ${await moveBlock(g, dx, dy)}`);
+        };
+
+        const fails = new Map(); // Teil -> Fehlversuche
+        const t0 = Date.now();
+        const report = () => {
+            const have = members.get(main()).size, left = members.size - 1;
+            const done = Math.max(1, stat.moves);
+            const eta = stat.moves > 4 ? `, noch ca. ${Math.max(1, Math.round((Date.now() - t0) / done * left / 1000))} s` : '';
+            ui.progress(have / N);
+            ui.status(`${have}/${N} Teile verbunden, ${left} Bloecke uebrig${eta}`);
+        };
+
+        // Kleinster Weg, der das Teil id unter dem Hauptblock freilegt
+        const uncover = async id => {
+            // Liegt ein loser Block obenauf? Dann den obersten davon an seinen Platz im Raster legen
+            const over = P.filter(q => {
+                const o = q.raw % N;
+                return q.t > P[id].t && grp[o] !== grp[id] && Math.abs(q.x - P[id].x) < 1.3 * cell.x && Math.abs(q.y - P[id].y) < 1.3 * cell.y;
+            }).sort((a, b) => b.t - a.t).map(q => q.raw % N);
+            for (const o of over) {
+                if (grp[o] === main()) continue;
+                const h = grip(o) || gripBlock(grp[o]);
+                if (!h) continue;
+                const tx = P[mainId].x + (col(h.id) - col(mainId)) * cell.x, ty = P[mainId].y + (row(h.id) - row(mainId)) * cell.y;
+                if (Math.hypot(tx - P[h.id].x, ty - P[h.id].y) < 3) continue;
+                const res = await moveBlock(h, tx - P[h.id].x, ty - P[h.id].y);
+                trace(`Teil ${id} ist von Teil ${o} verdeckt, dieses an seinen Platz gelegt: ${res}`);
+                return res !== 'verfehlt';
+            }
+            if (!over.some(o => grp[o] === main())) return false;
+            let l = Infinity, r = -Infinity, t = Infinity, b = -Infinity;
+            for (const m of members.get(main())) { l = Math.min(l, P[m].x); r = Math.max(r, P[m].x); t = Math.min(t, P[m].y); b = Math.max(b, P[m].y); }
+            const p = P[id], mx = 1.6 * cell.x, my = 1.6 * cell.y;
+            const opts = [[p.x + mx - l, 0], [p.x - mx - r, 0], [0, p.y + my - t], [0, p.y - my - b]]
+                .filter(([dx, dy]) => l + dx > cell.x && r + dx < cv.width - cell.x && t + dy > cell.y && b + dy < cv.height - cell.y)
+                .sort((a, c) => Math.hypot(...a) - Math.hypot(...c));
+            const g = gripBlock(main());
+            if (!opts.length || !g) return false;
+            const res = await moveBlock(g, opts[0][0], opts[0][1]);
+            trace(`Teil ${id} liegt unter dem Hauptblock, Block beiseite geschoben: ${res}`);
+            return res === 'ok';
+        };
+
+        // Verbindet alle Bloecke mit dem Hauptblock
+        const assemble = async () => {
+            let sinceCal = 0, uncovered = 0;
+            while (members.size > 1) {
+                if (finished()) return;
+                report();
+                // Kandidaten: fremde Teile direkt neben dem Hauptblock, wenigste Fehlversuche zuerst
+                let best = null, covered = null;
+                const seen = new Set();
+                for (const m of members.get(main())) for (const n of neighbours(m)) {
+                    if (grp[n] === main() || seen.has(n)) continue;
+                    seen.add(n);
+                    const f = fails.get(n) || 0;
+                    if (f >= 8) continue;
+                    if (best && f >= best.f) continue;
+                    const h = grip(n) || gripBlock(grp[n]);
+                    if (h) { best = { h, n, m, f }; if (!f) break; } else if (covered === null) covered = n;
+                }
+                if (!best) {
+                    if (covered !== null && uncovered++ < 40 && await uncover(covered)) continue;
+                    return;
+                }
+                const { h, m, n, f } = best;
+                // Ziel relativ zum direkten Nachbarn im Hauptblock; bei Wiederholung um 1 px versetzt
+                const jit = [[0, 0], [1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, -1], [0, 0]][f % 8];
+                const dx = P[m].x + (col(h.id) - col(m)) * cell.x - P[h.id].x + jit[0];
+                const dy = P[m].y + (row(h.id) - row(m)) * cell.y - P[h.id].y + jit[1];
+                const size = members.get(grp[h.id]).size, lv = level;
+                const res = await moveBlock(h, dx, dy);
+                if (res === 'fertig') return;
+                if (res === 'ok') {
+                    if (fits(m, h.id, tolDrop + 1)) join(main(), grp[h.id]);
+                    good();
+                    if (++sinceCal === 8 || sinceCal % 60 === 0) calibrate();
+                } else {
+                    fails.set(n, f + 1);
+                    bad();
+                }
+                if (res !== 'ok' || size > 1 || stat.moves <= 5 || stat.moves % 50 === 0) {
+                    trace(`Zug ${stat.moves}: Teil ${h.id} (Block ${size}) neben ${m}: ${res} [Stufe ${lv}]`);
+                }
+            }
+        };
+
+        // Ruettelprobe: Hauptblock ein Stueck ziehen. Nur was mitkommt, haengt wirklich fest.
+        const shake = async () => {
+            const g = gripBlock(main());
+            if (!g) return 0;
+            const before = members.get(main()).size;
+            const dir = P[mainId].x > cv.width / 2 ? -1 : 1;
+            for (let i = 0; i < 3; i++) {
+                const res = await moveBlock(g, dir * Math.max(4, Math.round(0.5 * cell.x)), 0);
+                if (res === 'fertig') return 0;
+                if (res === 'ok' || members.get(grp[g.id]).size !== before) break;
+                bad();
+            }
+            mainId = g.id;
+            if (members.get(main()).size < members.get(biggest()).size) mainId = members.get(biggest()).values().next().value;
+            return before - members.get(main()).size;
+        };
+
+        await placeMain();
+        for (let pass = 1; pass <= 6; pass++) {
+            await assemble();
+            await frames(6);
+            if (finished()) break;
+            const loose = await shake();
+            if (finished()) break;
+            trace(`Ruettelprobe ${pass}: ${loose} Teile hingen nicht fest, ${members.size} Bloecke`);
+            if (members.size === 1) { await frames(10); break; }
+            if (pass > 1) fails.clear();
         }
-        trace(`Zusammenfassung: ${placed}/${N} platziert in ${((Date.now() - tStart) / 1000).toFixed(1)}s, ` +
-            `${stats.moved} Zuege (${stats.moved ? (stats.ms / stats.moved).toFixed(0) : 0}ms pro Zug), ` +
-            `${stats.retries} Wiederholungen, ${stats.miss} daneben, Bilddauer im Schnitt ${perf.frames ? (perf.ms / perf.frames).toFixed(0) : '?'}ms (${perf.frames} Bilder)`);
-        return placed;
+
+        const ok = finished() || members.size === 1;
+        const have = ok ? N : members.get(main()).size;
+        ui.progress(have / N);
+        const sec = (Date.now() - t0) / 1000;
+        trace(`Zusammenfassung: ${have}/${N} Teile verbunden in ${sec.toFixed(1)} s, ${stat.moves} Zuege (${(sec * 1000 / Math.max(1, stat.moves)).toFixed(0)} ms pro Zug), ` +
+            `${stat.miss} verfehlt, ${stat.wrong} falsches Teil, ${stat.off} daneben, ${stat.pan} Hintergrund, Endstufe ${level}, Bilddauer ${(perf.ms / Math.max(1, perf.frames)).toFixed(0)} ms`);
+        trace(`Spielstatus: ${bodyClass()}`);
+        return { ok, have, N, sec };
     }
 
     // ---------- Protokolldatei ----------
-    function buildLog(reason) {
-        return [
-            `Jigidi Auto Solver v${VERSION} - Protokoll (${reason})`,
-            `Zeit: ${new Date().toISOString()}`,
-            `Seite: ${location.href}`,
-            `Browser: ${navigator.userAgent}`,
-            `Einstellungen: Tempo ${CFG.SPEED}, Runden ${CFG.ROUNDS}, Versuche ${CFG.TRIES}, Toleranz ${CFG.TOL}`,
-            ''
-        ].concat(logLines).join('\n') + '\n';
+    function saveLog(reason) {
+        let text = store.get('lastlog', '');
+        if (logLines.length) {
+            text = [`Jigidi Auto Solver v${VERSION} - Protokoll (${reason})`, `Zeit: ${new Date().toISOString()}`,
+                `Seite: ${location.href}`, `Browser: ${navigator.userAgent}`, ''].concat(logLines).join('\n') + '\n';
+            store.set('lastlog', text);
+        }
+        return text;
     }
-
     function download(text) {
-        const d = new Date(), z = n => String(n).padStart(2, '0');
-        const name = `jigidi-protokoll-${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.txt`;
+        const name = `jigidi-protokoll-${new Date().toLocaleString('sv').replace(/[-:]/g, '').replace(' ', '-')}.txt`;
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
         a.download = name;
@@ -383,113 +497,76 @@
         return name;
     }
 
-    function saveLog(reason) {
-        const text = logLines.length ? buildLog(reason) : store.get('lastlog', '');
-        if (!text) return null;
-        if (logLines.length) store.set('lastlog', text);
-        return download(text);
-    }
-
-    // ---------- UI + Start ----------
+    // ---------- Bedienfeld ----------
     function start() {
-        if (!document.cookie.split(';').some(c => c.trim().startsWith('access-token='))) return;
         const info = document.getElementById('tool-info-panel');
-        if (!info) return;
-        const dim = info.innerText.match(/(\d+)×(\d+)/);
+        const dim = info && info.textContent.match(/(\d+)\s*[×x]\s*(\d+)/);
         if (!dim) return;
-        const cols = parseInt(dim[1]), rows = parseInt(dim[2]);
-        const N = cols * rows;
+        const cols = +dim[1], rows = +dim[2];
 
         const box = document.createElement('div');
         box.id = 'jigidi-auto-solver';
         box.innerHTML = `
             <hr>
-            <strong>Auto Solver (experimentell)</strong>
-            <div style="display:flex;gap:.5rem;align-items:center;margin:.5rem 0;">
-                <button class="btn em" id="jas-go"><span style="font-weight:bold;cursor:pointer;">Auto-Solve</span></button>
-                <label style="font-size:.85rem;">Tempo
-                    <select id="jas-speed" style="color:black;">
-                        <option value="normal">normal</option>
-                        <option value="schnell">schnell</option>
-                        <option value="maximal">maximal</option>
-                    </select>
-                </label>
-                <label style="font-size:.85rem;">Raster px (0=auto)
-                    <input id="jas-pitch" type="number" min="0" value="${store.get('pitch', 0)}" style="width:5rem;color:black;">
-                </label>
+            <strong>Auto Solver ${VERSION}</strong>
+            <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.5rem 0">
+                <button type="button" class="btn em" id="jas-go">Auto-Solve</button>
+                <label style="font-size:.85rem">Tempo
+                    <select id="jas-mode" style="color:#000;background:#fff">
+                        <option value="vorsichtig">vorsichtig</option>
+                        <option value="auto">auto</option>
+                        <option value="turbo">turbo</option>
+                    </select></label>
             </div>
-            <div style="display:flex;gap:.5rem;margin-bottom:.5rem;">
-                <button class="btn" id="jas-stop" disabled title="Stoppt den Lauf (auch mit der Esc-Taste)">Stop (Esc)</button>
-                <button class="btn" id="jas-save">Protokoll speichern (.txt)</button>
-            </div>
-            <div id="jas-status" style="font-size:.85rem;"></div>
-            <pre id="jas-log" title="Klick = alles markieren" style="font-size:.7rem;max-height:14rem;overflow:auto;white-space:pre-wrap;user-select:all;margin:.5rem 0;"></pre>
+            <div style="height:6px;background:#8884;border-radius:3px;overflow:hidden"><div id="jas-bar" style="height:100%;width:0;background:#2e9e4f"></div></div>
+            <div id="jas-status" role="status" style="font-size:.85rem;margin:.4rem 0"></div>
+            <details style="font-size:.85rem"><summary>Protokoll</summary>
+                <pre id="jas-log" style="font-size:.7rem;max-height:14rem;overflow:auto;white-space:pre-wrap;user-select:all;margin:.4rem 0"></pre>
+                <button type="button" class="btn" id="jas-save">Speichern (.txt)</button>
+                <label><input type="checkbox" id="jas-auto" style="display:inline-block;width:auto"> nach jedem Lauf speichern</label>
+            </details>
             <hr>`;
         info.after(box);
-        const status = document.getElementById('jas-status');
-        const setStatus = t => { status.textContent = t; };
-        const logBox = document.getElementById('jas-log');
-        const lines = [];
-        traceFn = t => { lines.push(t); logBox.textContent += t + '\n'; logBox.scrollTop = logBox.scrollHeight; };
-        document.getElementById('jas-speed').value = CFG.SPEED;
-        document.getElementById('jas-save').addEventListener('click', () => {
-            const n = saveLog('manuell');
-            setStatus(n ? `Protokoll gespeichert: ${n}` : 'Noch kein Protokoll vorhanden.');
-        });
+        const $ = id => document.getElementById(id);
+        const go = $('jas-go'), mode = $('jas-mode'), auto = $('jas-auto'), logBox = $('jas-log');
+        const status = t => { $('jas-status').textContent = t; };
+        mode.value = MODES[store.get('mode', 'auto')] ? store.get('mode', 'auto') : 'auto';
+        auto.checked = store.get('autosave', true);
+        mode.addEventListener('change', () => store.set('mode', mode.value));
+        auto.addEventListener('change', () => store.set('autosave', auto.checked));
+        onLog = line => { logBox.append(line + '\n'); logBox.scrollTop = logBox.scrollHeight; };
 
-        document.getElementById('jas-go').addEventListener('click', () => {
-            store.set('pitch', parseFloat(document.getElementById('jas-pitch').value) || 0);
-            store.set('speed', document.getElementById('jas-speed').value);
-            store.set('run', true);
-            window.location.reload();
-        });
+        const signedIn = /(^|;\s*)access-token=/.test(document.cookie);
+        const hints = [];
+        if (!signedIn) hints.push('Nicht eingeloggt: Der Fortschritt geht beim Neuladen verloren.');
+        if (!/no-clock/.test(bodyClass())) hints.push('Zen Mode ist aus: Die Zeit koennte in der Bestenliste landen.');
+        status(hints.join(' ') || 'Bereit.');
 
-        if (!state.active) return;
-
-        const stopBtn = document.getElementById('jas-stop');
-        stopBtn.disabled = false;
-        const requestStop = () => {
-            if (stopRequested) return;
-            stopRequested = true;
-            stopBtn.disabled = true;
-            setStatus('Stoppe ...');
-        };
-        stopBtn.addEventListener('click', requestStop);
-        window.addEventListener('keydown', e => { if (e.key === 'Escape') requestStop(); }, true);
-
-        setStatus('Auto-Modus gestartet, suche Canvas ...');
-        (async () => {
+        const stop = () => { if (running && !stopRequested) { stopRequested = true; status('Stoppe ...'); } };
+        const run = async () => {
+            running = true; stopRequested = false;
+            logLines = []; logBox.textContent = ''; T0 = Date.now(); perf.frames = perf.ms = 0;
+            go.textContent = 'Stop (Esc)'; mode.disabled = true;
+            let reason = 'fertig', msg;
             try {
-                let cv = null;
-                for (let t = 0; t < 60 && !cv; t++) {
-                    const cs = [...document.querySelectorAll('canvas')];
-                    cs.sort((a, b) => b.width * b.height - a.width * a.height);
-                    cv = cs[0] || null;
-                    if (!cv) await sleep(500);
-                }
-                if (!cv) throw new Error('Kein Canvas gefunden.');
-                const placed = await run(cv, cols, rows, setStatus);
-                const bodyCls = (document.getElementById('body') || document.body).className.replace(/\s+/g, ' ');
-                stopBtn.disabled = true;
-                trace(`Fertig: ${placed}/${N} Teile platziert. Spielstatus: ${bodyCls}.`);
-                const fn = saveLog('fertig');
-                setStatus(`Fertig: ${placed}/${N} Teile platziert. Spielstatus: ${bodyCls}.${fn ? ' Protokoll: ' + fn : ''}`);
+                const r = await solve(cols, rows, { mode: mode.value, status, progress: f => { $('jas-bar').style.width = (f * 100).toFixed(1) + '%'; } });
+                msg = r.ok ? `Geloest: ${r.N} Teile in ${Math.round(r.sec)} s.`
+                    : `${r.have}/${r.N} Teile verbunden, der Rest liess sich nicht greifen. Nochmal starten setzt dort fort.`;
+                if (!r.ok) reason = 'unvollstaendig';
             } catch (e) {
-                // Falls mitten im Zug gestoppt wurde: Maustaste loslassen, damit Jigidi kein Teil festhaelt
-                if (held) { fire(held.cv, 'up', held.x, held.y, 0); held = null; }
-                stopBtn.disabled = true;
-                if (e.message === 'STOP') {
-                    trace('Vom Benutzer gestoppt.');
-                    const fn = saveLog('gestoppt');
-                    setStatus('Gestoppt.' + (fn ? ' Protokoll: ' + fn : '') + ' Zum erneuten Start auf Auto-Solve klicken.');
-                    return;
-                }
-                console.error('[AutoSolver]', e);
-                trace('FEHLER: ' + e.message);
-                const fn = saveLog('fehler');
-                setStatus('Fehler: ' + e.message + (fn ? ' (Protokoll: ' + fn + ')' : ''));
+                if (e.message === 'STOP') { reason = 'gestoppt'; msg = 'Gestoppt. Auto-Solve macht an dieser Stelle weiter.'; trace('Vom Benutzer gestoppt.'); }
+                else { reason = 'fehler'; msg = 'Fehler: ' + e.message; console.error('[AutoSolver]', e); trace(msg); }
+            } finally {
+                release(); // nie ein Teil an der Maus haengen lassen
+                running = false; stopRequested = false;
+                go.textContent = 'Auto-Solve'; mode.disabled = false;
             }
-        })();
+            const text = saveLog(reason);
+            status(msg + (auto.checked ? ' Protokoll: ' + download(text) : ''));
+        };
+        go.addEventListener('click', () => { if (running) stop(); else run(); });
+        window.addEventListener('keydown', e => { if (e.key === 'Escape' && running) { e.stopImmediatePropagation(); stop(); } }, true);
+        $('jas-save').addEventListener('click', () => { const t = saveLog('manuell'); status(t ? 'Protokoll gespeichert: ' + download(t) : 'Noch kein Protokoll vorhanden.'); });
     }
 
     if (document.readyState === 'complete') start();

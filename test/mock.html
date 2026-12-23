@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8"><title>Nachbau der Spielseite</title>
+<style>body{margin:0}canvas{display:block}#panel{position:fixed;right:0;top:0;width:300px;background:#fff}</style>
+<body><div id="body" class="no-clock mode-init game-loading"><div id="panel"><div id="tool-info-panel"></div></div></div>
+<script>
+// Vereinfachtes Modell nach den Messungen der Diagnose-Scripts, KEIN Jigidi-Code. Optionen in der URL.
+const o=Object.assign({cols:6,rows:5,cw:52,ch:50,scale:.25,margin:1,snap:.25,back:1,solved:0,lazy:0,pan:1,seed:1,W:1200,H:800,css:1},Object.fromEntries([...new URLSearchParams(location.search)].map(([k,v])=>[k,+v])));
+let sd=o.seed;const rnd=()=>{sd=(sd*1664525+1013904223)>>>0;return sd/4294967296};
+document.getElementById('tool-info-panel').textContent=o.cols+'×'+o.rows;
+const cv=document.createElement('canvas');cv.width=o.W;cv.height=o.H;cv.style.width=o.W*o.css+'px';
+const ctx=cv.getContext('2d'),N=o.cols*o.rows,S=o.scale,pcs=[];
+const V={},H={};const tab=()=>(rnd()<.5?-1:1);
+for(let r=0;r<o.rows;r++)for(let c=0;c<o.cols;c++){V[c+','+r]=tab();H[c+','+r]=tab()}
+const buf=document.createElement('canvas'),bx=buf.getContext('2d');
+let groups=[];
+for(let i=0;i<N;i++){const c=i%o.cols,r=i/o.cols|0,T=.3*Math.min(o.cw,o.ch);
+ const L=c&&V[c-1+','+r]<0?T:0,R=c<o.cols-1&&V[c+','+r]>0?T:0,U=r&&H[c+','+(r-1)]<0?T:0,D=r<o.rows-1&&H[c+','+r]>0?T:0;
+ const j=()=>o.margin+Math.floor(rnd()*2);
+ const ox=-(o.cw/2+L+j()),oy=-(o.ch/2+U+j()),w=Math.ceil(o.cw/2+R+j()-ox),h=Math.ceil(o.ch/2+D+j()-oy);
+ if(buf.width<w)buf.width=w;if(buf.height<h)buf.height=h;
+ bx.fillStyle=`hsl(${i*360/N},70%,50%)`;bx.fillRect(0,0,w,h);
+ bx.putImageData(bx.getImageData(0,0,w,h),0,0);
+ const p=document.createElement('canvas');p.width=w;p.height=h;p.getContext('2d').drawImage(buf,0,0);
+ pcs.push({i,c,r,p,ox,oy,L,R,U,D})}
+const mk=(ids,x,y)=>({ids,x,y}); // x,y = Ursprung des Rasters
+const k=Math.floor(N*o.solved);
+if(k)groups.push(mk([...Array(k).keys()],300.3,200.7));
+for(let i=k;i<N;i++){const p=pcs[i];groups.push(mk([i],20+rnd()*(o.W-360)-p.c*o.cw*S,20+rnd()*(o.H-40)-p.r*o.ch*S))}
+if(o.lose)groups.forEach(g=>{if(rnd()<o.lose){g.x=300;g.y=200}}); // liegt richtig, haengt aber nicht fest
+if(!k)groups.sort(()=>rnd()-.5);
+const gx=(g,p)=>g.x+p.c*o.cw*S,gy=(g,p)=>g.y+p.r*o.ch*S;
+let dirty=true,done=false;window.stats={downs:0,bg:0,merges:0};
+const draw=()=>{ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,o.W,o.H);for(const g of groups)for(const i of g.ids){const p=pcs[i];ctx.setTransform(S,0,0,S,gx(g,p),gy(g,p));ctx.drawImage(p.p,p.ox,p.oy)}};
+const hit=(x,y)=>{for(let a=groups.length-1;a>=0;a--){const g=groups[a];for(const i of g.ids){const p=pcs[i],dx=(x-gx(g,p))/S,dy=(y-gy(g,p))/S;if(Math.abs(dx)<o.cw/2&&Math.abs(dy)<o.ch/2)return g}}return null};
+let mx=0,my=0,hov=null,heldG=null,lx=0,ly=0,pan=false;const pt=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)*cv.width/r.width,(e.clientY-r.top)*cv.height/r.height]};
+document.addEventListener('mousemove',e=>{const[x,y]=pt(e);if(heldG){heldG.x+=x-lx;heldG.y+=y-ly;dirty=true}else if(pan){for(const g of groups){g.x+=x-lx;g.y+=y-ly}dirty=true}lx=x;ly=y;mx=x;my=y},true);
+cv.addEventListener('mousedown',e=>{const[x,y]=pt(e);lx=x;ly=y;stats.downs++;const g=o.lazy?hov:hit(x,y);if(g){heldG=g;groups.splice(groups.indexOf(g),1);groups.push(g);dirty=true}else{stats.bg++;pan=!!o.pan}},true);
+window.addEventListener('mouseup',()=>{pan=false;const g=heldG;heldG=null;if(!g)return;let again=true;
+ while(again){again=false;for(const q of groups){if(q===g)continue;if(Math.hypot(q.x-g.x,q.y-g.y)>o.snap*o.cw*S)continue;const set=new Set(q.ids);
+  if(g.ids.some(i=>{const p=pcs[i];return(p.c&&set.has(i-1))||(p.c<o.cols-1&&set.has(i+1))||set.has(i-o.cols)||set.has(i+o.cols)})){g.x=q.x;g.y=q.y;g.ids.push(...q.ids);groups.splice(groups.indexOf(q),1);stats.merges++;again=true;break}}}
+ if(o.back&&g.ids.length>1){groups.splice(groups.indexOf(g),1);groups.unshift(g)}
+ dirty=true;if(groups.length===1&&!done){done=true;stats.done=performance.now();document.getElementById('body').className='no-clock mode-online game-complete'}},true);
+const loop=()=>{if(o.lazy)hov=hit(mx,my);if(dirty){dirty=false;draw()}requestAnimationFrame(loop)};
+setTimeout(()=>{document.body.prepend(cv);document.getElementById('body').className='no-clock mode-online game-active';loop()},200);
+window.state=()=>({groups:groups.length,done,...stats});
+</script>
