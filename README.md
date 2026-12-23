@@ -2,7 +2,7 @@
 
 Experimentelles Userscript, das ein [Jigidi](https://www.jigidi.com)-Puzzle automatisch löst: Es liest aus Jigidis eigenen Zeichenaufrufen, welches Teil wo liegt, und zieht jedes Teil per simulierter Maus an seine richtige Position.
 
-> **Status: experimentell.** Version 2.0 wurde bisher nur gegen eine nachgebaute Spielseite getestet (siehe [Tests](#tests)), noch nicht auf Jigidi selbst. Jigidi kann sein Verhalten jederzeit ändern, dann muss das Script angepasst werden.
+> **Status: experimentell.** Version 2.0 ist gegen eine nachgebaute Spielseite getestet (siehe [Tests](#tests)) und lief auch auf Jigidi selbst erfolgreich. Jigidi kann sein Verhalten jederzeit ändern, dann muss das Script angepasst werden.
 
 ## Installation
 
