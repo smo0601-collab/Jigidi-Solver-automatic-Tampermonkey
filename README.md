@@ -21,7 +21,7 @@ Während des Laufs ist die eigene Maus über dem Puzzle gesperrt, damit sie kein
 
 **Tempo:** `auto` (Standard) wird bei Erfolg schneller und nach Fehlgriffen langsamer. `turbo` darf noch schneller werden, `vorsichtig` bleibt immer langsam.
 
-**Protokoll:** Aufklappbar im Panel, auf Wunsch nach jedem Lauf als `.txt` gespeichert.
+**Protokoll (optional):** Unter „Protokoll“ im Panel aufklappbar. Gespeichert wird nur auf Wunsch: einmalig mit **Speichern (.txt)** oder per Häkchen automatisch nach jedem Lauf. Voreingestellt ist aus.
 
 ## So funktioniert es
 
@@ -45,6 +45,7 @@ Während des Laufs ist die eigene Maus über dem Puzzle gesperrt, damit sie kein
 node test/run.mjs           # feste Fälle, u. a. 588 Teile
 node test/zufall.mjs 60     # zufällige Puzzles
 node test/interaktion.mjs   # Stoppen, Fortsetzen, Mausstörung
+node test/protokoll.mjs     # Protokoll nur auf Wunsch
 ```
 
 Die Tests zeigen, dass die Logik stimmt. Ob sich Jigidi genauso verhält wie der Nachbau, zeigen sie nicht.

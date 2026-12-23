@@ -7,7 +7,7 @@
 // @match       https://www.jigidi.com/*/s/*
 // @grant       none
 // @run-at      document-start
-// @version     2.0
+// @version     2.1
 // @description Loest Jigidi-Puzzles automatisch: erkennt Teile und bereits verbundene Bloecke aus den Zeichenaufrufen und zieht sie per simulierter Maus zusammen.
 // @license     MIT
 // @homepageURL https://github.com/smo0601-collab/Jigidi-Solver-automatic-Tampermonkey
@@ -25,7 +25,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.0';
+    const VERSION = '2.1';
 
     // Wartezeiten je Zug in Bildern: ueber dem Teil, nach dem Druecken, Zwischenschritte, am Ziel, nach dem Loslassen
     const LEVELS = [
@@ -523,7 +523,7 @@
             <details style="font-size:.85rem"><summary>Protokoll</summary>
                 <pre id="jas-log" style="font-size:.7rem;max-height:14rem;overflow:auto;white-space:pre-wrap;user-select:all;margin:.4rem 0"></pre>
                 <button type="button" class="btn" id="jas-save">Speichern (.txt)</button>
-                <label><input type="checkbox" id="jas-auto" style="display:inline-block;width:auto"> nach jedem Lauf speichern</label>
+                <label><input type="checkbox" id="jas-auto" style="display:inline-block;width:auto"> automatisch nach jedem Lauf speichern</label>
             </details>
             <hr>`;
         info.after(box);
@@ -531,7 +531,7 @@
         const go = $('jas-go'), mode = $('jas-mode'), auto = $('jas-auto'), logBox = $('jas-log');
         const status = t => { $('jas-status').textContent = t; };
         mode.value = MODES[store.get('mode', 'auto')] ? store.get('mode', 'auto') : 'auto';
-        auto.checked = store.get('autosave', true);
+        auto.checked = store.get('autosave', false);
         mode.addEventListener('change', () => store.set('mode', mode.value));
         auto.addEventListener('change', () => store.set('autosave', auto.checked));
         onLog = line => { logBox.append(line + '\n'); logBox.scrollTop = logBox.scrollHeight; };
